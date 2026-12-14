@@ -27,6 +27,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -304,16 +305,87 @@ def run_publish(c, queue, dry):
             save()
             log(f"  FAILED (attempt {item['attempts']} of {MAX_ATTEMPTS}): {e}")
 
-    nxt = next((i for i in queue["items"] if i.get("status") == "pending"), None)
+    nxt = next_pending(queue)
     log(f"Done: {posted} published, {errors} error(s). "
-        + (f"Next: {nxt.get('id')} at {nxt.get('scheduled_ist')}" if nxt else "Nothing left pending."))
+        + (f"Next: {nxt[1].get('id')} at {nxt[0]:%Y-%m-%d %H:%M} IST" if nxt else "Nothing left pending."))
     return 1 if errors else 0
+
+
+def next_pending(queue):
+    """(time, item) of the earliest pending item, or None."""
+    best = None
+    for it in queue["items"]:
+        if it.get("status") != "pending":
+            continue
+        try:
+            when = parse_when(it["scheduled_ist"])
+        except Exception:
+            continue
+        if best is None or when < best[0]:
+            best = (when, it)
+    return best
+
+
+def git(*args):
+    r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=HERE)
+    if r.returncode != 0:
+        log(f"  git {' '.join(args)} failed: {(r.stderr or r.stdout).strip()[:300]}")
+    return r.returncode == 0
+
+
+def commit_queue():
+    """Save queue.json back to the repo right away, so progress survives even if the run stops."""
+    if subprocess.run(["git", "diff", "--quiet", "--", "queue.json"], cwd=HERE).returncode == 0:
+        return
+    git("config", "user.name", "github-actions[bot]")
+    git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+    if git("add", "queue.json") and git("commit", "-m", "Update queue.json status"):
+        if git("pull", "--rebase") and git("push"):
+            log("  queue.json saved to GitHub")
+
+
+def set_output(name, value):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+
+
+def run_watch(c, queue, minutes):
+    """Stay awake and publish each Reel at its time, so posting doesn't depend on GitHub's timer.
+    Before the time limit, ask the workflow to start a fresh run (relaunch=true) if Reels are left."""
+    deadline = datetime.now(IST) + timedelta(minutes=minutes)
+    had_errors = False
+    while True:
+        if run_publish(c, queue, False):
+            had_errors = True
+        commit_queue()
+        nxt = next_pending(queue)
+        if not nxt:
+            log("All Reels done. Stopping.")
+            set_output("relaunch", "false")
+            return 1 if had_errors else 0
+        when, item = nxt
+        now = datetime.now(IST)
+        if when <= now:                       # still due = it just failed; retry in 5 minutes
+            when = now + timedelta(minutes=5)
+        if when > deadline:
+            log(f"Next Reel ({item.get('id')}) is at {nxt[0]:%Y-%m-%d %H:%M} IST, after this run's time limit. "
+                "Handing over to a fresh run.")
+            set_output("relaunch", "true")
+            return 1 if had_errors else 0
+        log(f"Waiting until {when:%Y-%m-%d %H:%M} IST for {item.get('id')}...")
+        while datetime.now(IST) < when:
+            time.sleep(min(60, max(1, (when - datetime.now(IST)).total_seconds())))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["post", "check", "dryrun"], default="post")
-    mode = ap.parse_args().mode
+    ap.add_argument("--watch", type=int, default=0,
+                    help="post mode: stay running up to this many minutes, publishing each Reel at its time")
+    opts = ap.parse_args()
+    mode = opts.mode
     dry = mode == "dryrun"
 
     api_key = os.environ.get("COMPOSIO_API_KEY", "").strip()
@@ -333,6 +405,8 @@ def main():
     if not c.account_id:
         log("ERROR: the COMPOSIO_CONNECTED_ACCOUNT_ID secret is not set. Run the workflow in 'check' mode to find it.")
         return 1
+    if mode == "post" and opts.watch > 0:
+        return run_watch(c, queue, opts.watch)
     return run_publish(c, queue, dry)
 
 
