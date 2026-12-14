@@ -116,6 +116,19 @@ class Composio:
         self.dry = dry
         self._fake_status_calls = 0
         self.last_caption = ""
+        self.user_id = os.environ.get("COMPOSIO_USER_ID", "").strip()   # looked up automatically if empty
+
+    def resolve_user_id(self):
+        """Composio needs the connection's user_id along with connected_account_id."""
+        if self.user_id or self.dry:
+            return
+        for a in self.instagram_accounts():
+            if a.get("id") == self.account_id:
+                self.user_id = str(a.get("user_id") or "")
+                break
+        if not self.user_id:
+            raise RuntimeError("couldn't find the user_id for COMPOSIO_CONNECTED_ACCOUNT_ID "
+                               "(is the id right, and from the same project as the API key?)")
 
     def request(self, method, path, body=None):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -143,8 +156,10 @@ class Composio:
     def tool(self, slug, arguments):
         if self.dry:
             return self._fake(slug, arguments)
+        self.resolve_user_id()
         out = self.request("POST", f"/tools/execute/{slug}",
-                           {"connected_account_id": self.account_id, "arguments": arguments})
+                           {"connected_account_id": self.account_id, "user_id": self.user_id,
+                            "arguments": arguments})
         if not out.get("successful"):
             raise RuntimeError(f"{slug} failed: {json.dumps(out.get('error'), ensure_ascii=False)[:800]}")
         return out.get("data") or {}
