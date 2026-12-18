@@ -14,6 +14,11 @@ Modes (--mode):
   post    publish due Reels (default; used by the schedule)
   check   test the Composio connection, list Instagram connected-account ids, show the queue
   dryrun  run the whole flow with fake responses: no API calls, queue.json not changed
+  commit  save queue.json to GitHub, merged with the newest copy there (workflow's last step)
+
+No double posts (fixed after 2026-12-17): before each Reel it re-reads the newest queue.json from
+GitHub and skips anything already marked published there, and it skips a Reel whose exact caption
+already went live on Instagram in the last 36 hours.
 
 Environment:
   COMPOSIO_API_KEY               Composio project API key (required for post/check)
@@ -184,6 +189,33 @@ class Composio:
         return {}
 
 
+# ---------- duplicate guard: is this caption already live on Instagram? ----------
+def already_on_instagram(c, caption):
+    """Return (media_id, permalink) if a post with this exact caption went up in the last 36 hours.
+    A failed check never blocks posting."""
+    if c.dry:
+        return None
+    try:
+        res = c.tool("INSTAGRAM_GET_IG_USER_MEDIA",
+                     {"ig_user_id": IG_USER_ID, "limit": 15, "fields": "id,caption,permalink,timestamp"})
+        media = res.get("data") if isinstance(res, dict) else None
+        if not isinstance(media, list):
+            media = find_value(res, "data")
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
+        for m in media if isinstance(media, list) else []:
+            if str(m.get("caption") or "").strip() != caption.strip():
+                continue
+            try:
+                when = datetime.fromisoformat(str(m.get("timestamp")).replace("Z", "+00:00").replace("+0000", "+00:00"))
+            except Exception:
+                when = datetime.now(timezone.utc)
+            if when >= cutoff:
+                return str(m.get("id") or ""), str(m.get("permalink") or "")
+    except Exception as e:
+        log(f"  (duplicate check skipped: {e})")
+    return None
+
+
 # ---------- publish one item ----------
 def publish_item(c, item, save):
     caption = str(item.get("caption") or "")
@@ -191,6 +223,19 @@ def publish_item(c, item, save):
     if problem:
         raise RuntimeError(f"caption check failed: {problem}")
     c.last_caption = caption
+
+    if not item.get("creation_id"):
+        found = already_on_instagram(c, caption)
+        if found:
+            item["status"] = "published"
+            item["media_id"] = found[0]
+            if found[1]:
+                item["permalink"] = found[1]
+            item["note"] = "already live on Instagram; not posted again"
+            item.pop("last_error", None)
+            save()
+            log(f"  already live ({found[1] or found[0]}), NOT posting again")
+            return False
 
     creation_id = item.get("creation_id")          # reuse a container from an earlier attempt
     if not creation_id:
@@ -247,6 +292,7 @@ def publish_item(c, item, save):
         save()
     except Exception as e:  # already published; just couldn't read it back
         log(f"  (published, but couldn't read it back: {e})")
+    return True
 
 
 # ---------- modes ----------
@@ -274,11 +320,18 @@ def run_check(c, queue):
 
 def run_publish(c, queue, dry):
     save = (lambda: None) if dry else (lambda: save_queue(queue))
+    if not dry:
+        sync_queue(queue)                     # never act on an old copy of the queue
     now = datetime.now(IST)
     posted = errors = 0
-    for item in queue["items"]:
+    for item in list(queue["items"]):
         if item.get("status") != "pending":
             continue
+        if not dry:
+            sync_queue(queue)                 # re-check right before posting this one
+            item = next((i for i in queue["items"] if i.get("id") == item.get("id")), None)
+            if not item or item.get("status") != "pending":
+                continue
         try:
             when = parse_when(item["scheduled_ist"])
         except Exception as e:
@@ -294,8 +347,8 @@ def run_publish(c, queue, dry):
 
         log(f"{item.get('id')}: due at {when:%Y-%m-%d %H:%M} IST, publishing...")
         try:
-            publish_item(c, item, save)
-            posted += 1
+            if publish_item(c, item, save):
+                posted += 1
         except Exception as e:
             errors += 1
             item["attempts"] = int(item.get("attempts") or 0) + 1
@@ -326,22 +379,90 @@ def next_pending(queue):
     return best
 
 
-def git(*args):
+def git(*args, quiet=False):
     r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=HERE)
-    if r.returncode != 0:
+    if r.returncode != 0 and not quiet:
         log(f"  git {' '.join(args)} failed: {(r.stderr or r.stdout).strip()[:300]}")
-    return r.returncode == 0
+    return r
 
 
-def commit_queue():
-    """Save queue.json back to the repo right away, so progress survives even if the run stops."""
-    if subprocess.run(["git", "diff", "--quiet", "--", "queue.json"], cwd=HERE).returncode == 0:
+BRANCH = os.environ.get("QUEUE_BRANCH") or "main"
+FINAL = ("published", "failed", "skipped_late")
+
+
+def use_git():
+    return os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("QUEUE_GIT_SYNC") == "1"
+
+
+def merge_queues(remote, local):
+    """The newest queue on GitHub decides which Reels exist (a new batch may have been pushed).
+    For each one, keep whichever copy got further: a Reel marked published anywhere stays published,
+    so two runs can never both post it."""
+    local_by_id = {i.get("id"): i for i in local.get("items", [])}
+    merged = dict(remote)
+    items = []
+    for r in remote.get("items", []):
+        l = local_by_id.get(r.get("id"))
+        if l is None or r.get("status") in FINAL:
+            items.append(r)
+        elif l.get("status") in FINAL:
+            items.append(l)
+        else:                                  # both still pending: GitHub's copy, plus our progress
+            x = dict(r)
+            for k in ("creation_id", "attempts", "last_error"):
+                if l.get(k) not in (None, "") and x.get(k) in (None, ""):
+                    x[k] = l[k]
+            items.append(x)
+    merged["items"] = items
+    return merged
+
+
+def sync_queue(queue):
+    """Pull the newest queue.json from GitHub and merge it into ours (in place).
+    Fixes the 17 Dec double posts: a run that waited in line started with a 4-hour-old copy."""
+    if not use_git():
+        return
+    if git("fetch", "--quiet", "origin", BRANCH).returncode != 0:
+        log("  WARNING: couldn't fetch the newest queue from GitHub; relying on the Instagram duplicate check")
+        return
+    r = git("show", f"origin/{BRANCH}:queue.json", quiet=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return
+    try:
+        remote = json.loads(r.stdout.lstrip("﻿"))
+    except Exception as e:
+        log(f"  WARNING: GitHub's queue.json couldn't be read ({e})")
+        return
+    if isinstance(remote, list):
+        remote = {"items": remote}
+    merged = merge_queues(remote, queue)
+    queue.clear()
+    queue.update(merged)
+    save_queue(queue)
+
+
+def commit_queue(queue):
+    """Save queue.json back to GitHub right away, merged with the newest copy there, so progress
+    survives if the run stops and no other run ever works from an old copy. Retries on a race."""
+    if not use_git():
         return
     git("config", "user.name", "github-actions[bot]")
     git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
-    if git("add", "queue.json") and git("commit", "-m", "Update queue.json status"):
-        if git("pull", "--rebase") and git("push"):
+    for attempt in range(1, 4):
+        sync_queue(queue)
+        if git("reset", "--quiet", "--mixed", f"origin/{BRANCH}").returncode != 0:
+            return
+        if subprocess.run(["git", "diff", "--quiet", "--", "queue.json"], cwd=HERE).returncode == 0:
+            return                             # GitHub already has exactly this
+        git("add", "queue.json")
+        if git("commit", "--quiet", "-m", "Update queue.json status").returncode != 0:
+            return
+        if git("push", "--quiet", "origin", f"HEAD:{BRANCH}", quiet=True).returncode == 0:
             log("  queue.json saved to GitHub")
+            return
+        log(f"  push raced with another change (attempt {attempt} of 3), merging again...")
+        time.sleep(3)
+    log("  WARNING: couldn't save queue.json to GitHub after 3 tries")
 
 
 def set_output(name, value):
@@ -359,7 +480,7 @@ def run_watch(c, queue, minutes):
     while True:
         if run_publish(c, queue, False):
             had_errors = True
-        commit_queue()
+        commit_queue(queue)
         nxt = next_pending(queue)
         if not nxt:
             log("All Reels done. Stopping.")
@@ -381,12 +502,17 @@ def run_watch(c, queue, minutes):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["post", "check", "dryrun"], default="post")
+    ap.add_argument("--mode", choices=["post", "check", "dryrun", "commit"], default="post")
     ap.add_argument("--watch", type=int, default=0,
                     help="post mode: stay running up to this many minutes, publishing each Reel at its time")
     opts = ap.parse_args()
     mode = opts.mode
     dry = mode == "dryrun"
+
+    if mode == "commit":                       # used by the workflow's last step: merge-safe save
+        q = load_queue()
+        commit_queue(q)
+        return 0
 
     api_key = os.environ.get("COMPOSIO_API_KEY", "").strip()
     account = os.environ.get("COMPOSIO_CONNECTED_ACCOUNT_ID", "").strip()
