@@ -5,7 +5,9 @@
 #  2. Each "post" run stays awake (up to about 5.5 hours) and publishes every Reel at its
 #     scheduled time, then starts a fresh run if Reels are still waiting. So posting keeps
 #     going even if GitHub's timer is late or skips runs.
-# Only one run works at a time (concurrency), so a Reel is never posted twice.
+# Only one run works at a time (concurrency). A run that waited in line checks out the newest
+# main (not the old commit it was started from), and the publisher re-reads GitHub's queue.json
+# before every Reel, so a Reel is never posted twice (that happened on 2026-12-17).
 name: Publish due Reels
 
 on:
@@ -33,6 +35,8 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main   # newest queue, not the commit this run was triggered on
 
       - name: Publish due Reels
         id: pub
@@ -49,17 +53,7 @@ jobs:
 
       - name: Commit queue.json
         if: always() && (inputs.mode || 'post') == 'post'
-        run: |
-          if git diff --quiet -- queue.json; then
-            echo "queue.json unchanged."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add queue.json
-          git commit -m "Update queue.json status"
-          git pull --rebase
-          git push
+        run: python3 cloud_publisher.py --mode commit
 
       - name: Start the next run (Reels still waiting)
         if: always() && steps.pub.outputs.relaunch == 'true'
